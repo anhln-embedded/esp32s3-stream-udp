@@ -11,12 +11,14 @@
 #include "sys/socket.h"
 #include <arpa/inet.h>
 #include <mbedtls/base64.h>
+#include <stdbool.h>
 
 static const char *TAG = "udp_server";
 static TaskHandle_t udp_task = NULL;
 static TaskHandle_t stream_task = NULL;
 static int server_sock = -1;
 static uint32_t frame_id = 0;
+static bool sensor_supports_jpeg = false;
 
 #define UDP_PORT 1234
 
@@ -65,6 +67,31 @@ static void stream_task_fn(void *arg)
 			continue;
 		}
 
+		/* Quick sanity check: ensure FB size matches expected for raw formats. If mismatch,
+		   skip to avoid convert_line_format errors and wasted CPU. */
+		if (fb->format != PIXFORMAT_JPEG)
+		{
+			int bpp = 0;
+			if (fb->format == PIXFORMAT_RGB565 || fb->format == PIXFORMAT_YUV422)
+				bpp = 2;
+			else if (fb->format == PIXFORMAT_RGB888)
+				bpp = 3;
+			else if (fb->format == PIXFORMAT_GRAYSCALE || fb->format == PIXFORMAT_RAW)
+				bpp = 1;
+			if (bpp > 0)
+			{
+				size_t expected = (size_t)fb->width * (size_t)fb->height * (size_t)bpp;
+				if (expected != fb->len)
+				{
+					ESP_LOGW(TAG, "stream: FB-SIZE mismatch: expected=%u len=%u fmt=%d w=%d h=%d, skipping", (unsigned)expected, (unsigned)fb->len, fb->format,
+					         fb->width, fb->height);
+					esp_camera_fb_return(fb);
+					vTaskDelay(pdMS_TO_TICKS(5));
+					continue;
+				}
+			}
+		}
+
 		uint8_t *jpg_buf = NULL;
 		size_t jpg_len = 0;
 		bool converted = false;
@@ -76,6 +103,19 @@ static void stream_task_fn(void *arg)
 		}
 		else
 		{
+			/* throttle conversion interval (ms) when sensor not native JPEG */
+			const uint32_t conv_interval_ms = 200; // at most one conversion every 200ms
+			uint32_t last_conv_time_ms = 0;
+			uint32_t now_ms = esp_log_timestamp();
+			if (!sensor_supports_jpeg && (now_ms - last_conv_time_ms) < conv_interval_ms)
+			{
+				/* skip conversion this time */
+				esp_camera_fb_return(fb);
+				taskYIELD();
+				continue;
+			}
+
+			uint32_t t0 = esp_log_timestamp();
 			if (!frame2jpg(fb, 30, &jpg_buf, &jpg_len))
 			{
 				ESP_LOGE(TAG, "stream: frame2jpg failed");
@@ -85,6 +125,18 @@ static void stream_task_fn(void *arg)
 			else
 			{
 				converted = true; // allocated by frame2jpg
+			}
+			uint32_t t1 = esp_log_timestamp();
+			uint32_t took_ms = (t1 - t0);
+			last_conv_time_ms = now_ms;
+
+			if (took_ms > 150)
+			{
+				if (converted && jpg_buf)
+					heap_caps_free(jpg_buf);
+				esp_camera_fb_return(fb);
+				vTaskDelay(pdMS_TO_TICKS(10));
+				continue;
 			}
 		}
 

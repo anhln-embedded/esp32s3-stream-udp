@@ -351,11 +351,12 @@ void bsp_camera_init(void)
 	config.pin_pwdn = CAMERA_PIN_PWDN;
 	config.pin_reset = CAMERA_PIN_RESET;
 	config.xclk_freq_hz = XCLK_FREQ_HZ;
-	config.pixel_format = PIXFORMAT_RGB565;
+	config.pixel_format = PIXFORMAT_RGB565; // use RGB565 by default; some sensors don't support native JPEG
 	config.frame_size = FRAMESIZE_QVGA;
-	config.jpeg_quality = 12;
-	// Reduce fb_count to 1 to lower PSRAM usage and avoid fragmentation when Wi‑Fi is active
-	config.fb_count = 1;
+	/* Use a slightly higher quality index (smaller images) to reduce network traffic and speed up streaming */
+	config.jpeg_quality = 20;
+	// Increase fb_count to allow multiple consumers (LCD + UDP stream) to call esp_camera_fb_get()
+	config.fb_count = 2;
 	config.fb_location = CAMERA_FB_IN_PSRAM;
 	config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
@@ -369,9 +370,16 @@ void bsp_camera_init(void)
 
 	sensor_t *s = esp_camera_sensor_get(); // 获取摄像头型号
 
-	if (s->id.PID == GC0308_PID)
+	if (s)
 	{
-		s->set_hmirror(s, 1); // 这里控制摄像头镜像 写1镜像 写0不镜像
+		/* Don't force PIXFORMAT_JPEG — not all sensors support it. Keep sensor's default pixformat and only change framesize. */
+		if (s->set_framesize)
+			s->set_framesize(s, FRAMESIZE_QVGA);
+
+		if (s->id.PID == GC0308_PID)
+		{
+			s->set_hmirror(s, 1); // 这里控制摄像头镜像 写1镜像 写0不镜像
+		}
 	}
 }
 
@@ -404,11 +412,11 @@ static void task_process_camera(void *arg)
 // 让摄像头显示到LCD
 void app_camera_lcd(void)
 {
-	// Queue length 1 is sufficient when fb_count = 1
-	xQueueLCDFrame = xQueueCreate(1, sizeof(camera_fb_t *));
+	// Queue length 2 to match fb_count and avoid blocking camera task when another consumer is active
+	xQueueLCDFrame = xQueueCreate(2, sizeof(camera_fb_t *));
 	/* reduce stacks to free internal RAM; increase later if you see stack overflows */
 	xTaskCreatePinnedToCore(task_process_camera, "task_process_camera", 1024, NULL, 5, NULL, 1);
-	xTaskCreatePinnedToCore(task_process_lcd, "task_process_lcd", 1024 * 2 , NULL, 5, NULL, 0);
+	xTaskCreatePinnedToCore(task_process_lcd, "task_process_lcd", 1024 * 2, NULL, 5, NULL, 0);
 }
 
 /********************    摄像头 ↑   *************************/
