@@ -14,8 +14,12 @@ from pathlib import Path
 
 def main():
     p = argparse.ArgumentParser(description="UDP test client (send -> wait for ACK)")
-    p.add_argument("host", help="Target IP or hostname (device)")
-    p.add_argument("-p", "--port", type=int, default=1234, help="Target UDP port (default 1234)")
+    # Positional host kept for backward compatibility but made optional so
+    # --server-ip can be used instead.
+    p.add_argument("host", nargs='?', help="Target IP or hostname (device). Can also use --server-ip")
+    p.add_argument("-p", "--port", dest="port", type=int, default=1234, help="Target UDP port (default 1234). Can also use --server-port")
+    p.add_argument("--server-ip", dest="server_ip", help="Alternative to positional host")
+    p.add_argument("--server-port", dest="server_port", type=int, help="Alternative to -p/--port")
     p.add_argument("-m", "--message", default="hello from pc", help="Message text to send")
     p.add_argument("-f", "--file", type=Path, help="Send file contents (binary) instead of text")
     p.add_argument("-c", "--count", type=int, default=1, help="Number of packets to send")
@@ -31,7 +35,13 @@ def main():
     else:
         data = args.message.encode("utf-8")
 
-    print(f"Sending to {args.host}:{args.port} (count={args.count}, timeout={args.timeout}s)")
+    # Resolve target host/port: explicit flags override positional/flag values.
+    target_host = args.server_ip if args.server_ip else args.host
+    target_port = args.server_port if args.server_port else args.port
+    if not target_host:
+        p.error("target host required (positional 'host' or --server-ip)")
+
+    print(f"Sending to {target_host}:{target_port} (count={args.count}, timeout={args.timeout}s)")
 
     success = 0
 
@@ -48,9 +58,9 @@ def main():
         for i in range(1, args.count + 1):
             try:
                 if args.verbose:
-                    print(f"[{i}] -> sending {len(data)} bytes to {args.host}:{args.port}")
+                    print(f"[{i}] -> sending {len(data)} bytes to {target_host}:{target_port}")
                 t0 = time.time()
-                sock.sendto(data, (args.host, args.port))
+                sock.sendto(data, (target_host, target_port))
 
                 try:
                     resp, addr = sock.recvfrom(65536)

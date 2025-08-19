@@ -1,4 +1,5 @@
 #include "esp32_s3_szp.h"
+#include "esp_heap_caps.h"
 #include <stdio.h>
 
 static const char *TAG = "esp32_s3_szp";
@@ -295,24 +296,25 @@ void lcd_draw_pictrue(int x_start, int y_start, int x_end, int y_end, const unsi
 void lcd_set_color(uint16_t color)
 {
 	// 分配内存 这里分配了液晶屏一行数据需要的大小
-	uint16_t *buffer = (uint16_t *)heap_caps_malloc(BSP_LCD_H_RES * sizeof(uint16_t), MALLOC_CAP_8BIT | MALLOC_CAP_SPIRAM);
+	/* allocate a small DMA-capable line buffer in internal or DMA-capable memory
+	   so the LCD DMA can access it without extra PSRAM->DMA copies */
+	uint16_t *buffer = (uint16_t *)heap_caps_malloc(BSP_LCD_H_RES * sizeof(uint16_t), MALLOC_CAP_DMA);
 
 	if (NULL == buffer)
 	{
 		ESP_LOGE(TAG, "Memory for bitmap is not enough");
+		return;
 	}
-	else
+
+	for (size_t i = 0; i < BSP_LCD_H_RES; i++) // 给缓存中放入颜色数据
 	{
-		for (size_t i = 0; i < BSP_LCD_H_RES; i++) // 给缓存中放入颜色数据
-		{
-			buffer[i] = color;
-		}
-		for (int y = 0; y < 240; y++) // 显示整屏颜色
-		{
-			esp_lcd_panel_draw_bitmap(panel_handle, 0, y, 320, y + 1, buffer);
-		}
-		free(buffer); // 释放内存
+		buffer[i] = color;
 	}
+	for (int y = 0; y < 240; y++) // 显示整屏颜色
+	{
+		esp_lcd_panel_draw_bitmap(panel_handle, 0, y, 320, y + 1, buffer);
+	}
+	heap_caps_free(buffer); // 释放内存
 }
 /***************    LCD显示屏 ↑   *************************/
 /***********************************************************/
@@ -404,8 +406,9 @@ void app_camera_lcd(void)
 {
 	// Queue length 1 is sufficient when fb_count = 1
 	xQueueLCDFrame = xQueueCreate(1, sizeof(camera_fb_t *));
-	xTaskCreatePinnedToCore(task_process_camera, "task_process_camera", 3 * 1024, NULL, 5, NULL, 1);
-	xTaskCreatePinnedToCore(task_process_lcd, "task_process_lcd", 4 * 1024, NULL, 5, NULL, 0);
+	/* reduce stacks to free internal RAM; increase later if you see stack overflows */
+	xTaskCreatePinnedToCore(task_process_camera, "task_process_camera", 1024, NULL, 5, NULL, 1);
+	xTaskCreatePinnedToCore(task_process_lcd, "task_process_lcd", 1024 * 2 , NULL, 5, NULL, 0);
 }
 
 /********************    摄像头 ↑   *************************/

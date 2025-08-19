@@ -1,12 +1,12 @@
 #include "esp32_s3_szp.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 #include "udp_server.h"
 #include <stdio.h>
 
-
-#define WIFI_SSID "Tang 4."
-#define WIFI_PASS "0342349948"
+#define WIFI_SSID "han_lap_2G"
+#define WIFI_PASS "12345678"
 #define WIFI_MAXIMUM_RETRY 5
 #define UDP_PORT 1234
 
@@ -54,21 +54,33 @@ static void event_handler(void *arg, esp_event_base_t event_base, int32_t event_
 		{
 			ESP_LOGE(TAG, "WiFi connection failed after %d attempts", WIFI_MAXIMUM_RETRY);
 		}
+
+		/* Stop UDP server when WiFi disconnects to free resources */
+		if (udp_server_started)
+		{
+			stop_udp_server();
+			udp_server_started = false;
+		}
 	}
 	else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
 	{
 
 		ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
 		ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
-		
 		wifi_retry_count = 0;
 
-		// Start UDP server when we have IP
+		/* Log current heap situation right after getting an IP address */
+		size_t free_total = esp_get_free_heap_size();
+		size_t free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+		size_t free_spiram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+		ESP_LOGI(TAG, "heap after IP: total=%u internal=%u spiram=%u", (unsigned)free_total, (unsigned)free_internal, (unsigned)free_spiram);
+
+		/* Start UDP server when we have IP */
 		if (!udp_server_started)
 		{
 			start_udp_server();
 			udp_server_started = true;
-            ESP_LOGI(TAG, "UDP video streaming will be available on port %d", UDP_PORT);
+			ESP_LOGI(TAG, "UDP video streaming will be available on port %d", UDP_PORT);
 		}
 	}
 }
