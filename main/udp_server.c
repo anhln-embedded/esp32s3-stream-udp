@@ -1,18 +1,150 @@
 #include "udp_server.h"
+#include "esp_camera.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "img_converters.h"
 #include "netdb.h"
 #include "string.h"
 #include "sys/socket.h"
+#include <arpa/inet.h>
+#include <mbedtls/base64.h>
 
 static const char *TAG = "udp_server";
 static TaskHandle_t udp_task = NULL;
+static TaskHandle_t stream_task = NULL;
 static int server_sock = -1;
+static uint32_t frame_id = 0;
 
 #define UDP_PORT 1234
+
+typedef struct
+{
+	struct sockaddr_storage addr;
+	socklen_t addr_len;
+} stream_client_t;
+
+static void stream_task_fn(void *arg)
+{
+	stream_client_t client;
+	if (arg)
+	{
+		stream_client_t *p = (stream_client_t *)arg;
+		memcpy(&client, p, sizeof(client));
+		heap_caps_free(p);
+	}
+	else
+	{
+		vTaskDelete(NULL);
+		return;
+	}
+
+	const size_t RX_BUF_SIZE = 1472; /* increased to fit larger MTU, fewer chunks */
+	ESP_LOGI(TAG, "stream_task_fn started for client (will stream frames)");
+
+	while (1)
+	{
+		camera_fb_t *fb = NULL;
+		// const int max_attempts = 3;
+		// int attempt = 0;
+		// while (attempt < max_attempts)
+		// {
+		// 	fb = esp_camera_fb_get();
+		// 	if (fb)
+		// 		break;
+		// 	taskYIELD();
+		// 	attempt++;
+		// }
+		fb = esp_camera_fb_get();
+		if (!fb)
+		{
+			ESP_LOGW(TAG, "stream: failed to get frame, skipping");
+			vTaskDelay(pdMS_TO_TICKS(200));
+			continue;
+		}
+
+		uint8_t *jpg_buf = NULL;
+		size_t jpg_len = 0;
+		bool converted = false;
+
+		if (fb->format == PIXFORMAT_JPEG)
+		{
+			jpg_buf = fb->buf;
+			jpg_len = fb->len;
+		}
+		else
+		{
+			if (!frame2jpg(fb, 30, &jpg_buf, &jpg_len))
+			{
+				ESP_LOGE(TAG, "stream: frame2jpg failed");
+				jpg_buf = NULL;
+				jpg_len = 0;
+			}
+			else
+			{
+				converted = true; // allocated by frame2jpg
+			}
+		}
+
+		if (jpg_buf && jpg_len > 0)
+		{
+			const size_t HDR_SZ = 8; // 4 bytes frame_id, 2 bytes total_chunks, 2 bytes chunk_idx
+			const size_t CHUNK_PAYLOAD = RX_BUF_SIZE - HDR_SZ;
+			uint16_t total_chunks = (jpg_len + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD;
+
+			uint8_t *pkt = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+			if (!pkt)
+			{
+				ESP_LOGE(TAG, "stream: failed to alloc packet buffer");
+			}
+			else
+			{
+				size_t offset = 0;
+				for (uint16_t ci = 0; ci < total_chunks; ++ci)
+				{
+					size_t this_len = jpg_len - offset;
+					if (this_len > CHUNK_PAYLOAD)
+						this_len = CHUNK_PAYLOAD;
+
+					uint32_t net_fid = htonl(frame_id);
+					uint16_t net_total = htons(total_chunks);
+					uint16_t net_idx = htons(ci);
+
+					memcpy(pkt, &net_fid, 4);
+					memcpy(pkt + 4, &net_total, 2);
+					memcpy(pkt + 6, &net_idx, 2);
+					memcpy(pkt + HDR_SZ, jpg_buf + offset, this_len);
+
+					ssize_t sent = sendto(server_sock, pkt, HDR_SZ + this_len, 0, (struct sockaddr *)&client.addr, client.addr_len);
+					if (sent < 0)
+					{
+						ESP_LOGE(TAG, "stream: sendto failed chunk %u: errno %d", (unsigned)ci, errno);
+						break;
+					}
+
+					offset += this_len;
+					/* yield instead of sleeping to keep latency low and allow scheduler to run other tasks */
+					taskYIELD();
+				}
+
+				frame_id++;
+				heap_caps_free(pkt);
+			}
+		}
+
+		if (converted && jpg_buf)
+			heap_caps_free(jpg_buf);
+
+		esp_camera_fb_return(fb);
+
+		// yield to allow other tasks to run; keeps frame cadence high
+		taskYIELD();
+	}
+
+	vTaskDelete(NULL);
+}
 
 static void udp_task_fn(void *arg)
 {
@@ -72,7 +204,6 @@ static void udp_task_fn(void *arg)
 		rx_buffer[len] = 0; // null terminate
 
 		// log source
-		char addr_str[128];
 		if (sourceAddr.ss_family == AF_INET)
 		{
 			struct sockaddr_in *sa = (struct sockaddr_in *)&sourceAddr;
@@ -86,13 +217,185 @@ static void udp_task_fn(void *arg)
 			ESP_LOGI(TAG, "Received %d bytes from [%s]:%d -> %s", len, addr_str, ntohs(sa6->sin6_port), rx_buffer);
 		}
 
-		// send ACK
-		const char *ack = "ACK";
-		int sent = sendto(server_sock, ack, strlen(ack), 0, (struct sockaddr *)&sourceAddr, socklen);
-		if (sent < 0)
+		if (strcmp((char *)rx_buffer, "GET") == 0)
 		{
-			ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
-			break;
+
+			camera_fb_t *fb = NULL;
+			const int max_attempts = 5;
+			int attempt = 0;
+			while (attempt < max_attempts)
+			{
+
+				fb = esp_camera_fb_get();
+
+				if (fb)
+					break;
+
+				ESP_LOGW(TAG, "esp_camera_fb_get returned NULL, retry %d/%d", attempt + 1, max_attempts);
+				vTaskDelay(pdMS_TO_TICKS(200));
+				attempt++;
+			}
+
+			if (!fb)
+			{
+				ESP_LOGE(TAG, "Failed to get camera frame after %d attempts", max_attempts);
+			}
+			else
+			{
+				uint8_t *jpg_buf = NULL;
+				size_t jpg_len = 0;
+				bool converted = false;
+
+				if (fb->format == PIXFORMAT_JPEG)
+				{
+					jpg_buf = fb->buf;
+					jpg_len = fb->len;
+				}
+				else
+				{
+					if (!frame2jpg(fb, 80, &jpg_buf, &jpg_len))
+					{
+						ESP_LOGE(TAG, "frame2jpg failed");
+						jpg_buf = NULL;
+						jpg_len = 0;
+					}
+					else
+					{
+						converted = true; // jpg_buf allocated by frame2jpg
+					}
+				}
+
+				if (jpg_buf && jpg_len > 0)
+				{
+					// base64 encode
+					size_t b64_max = ((jpg_len + 2) / 3) * 4 + 4;
+					uint8_t *b64 = heap_caps_malloc(b64_max, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+					if (b64)
+					{
+						size_t out_len = 0;
+						int rc = mbedtls_base64_encode(b64, b64_max, &out_len, jpg_buf, jpg_len);
+						if (rc == 0 && out_len > 0)
+						{
+							/* send raw JPEG bytes (avoid base64 expansion); b64 currently holds the raw jpg when not using base64
+							   but we already have jpg_buf/jpg_len -- use those to send raw binary */
+							const size_t HDR_SZ = 8;
+							const size_t CHUNK_PAYLOAD = RX_BUF_SIZE - HDR_SZ;
+							uint16_t total_chunks = (jpg_len + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD;
+
+							ESP_LOGI(TAG, "Sending JPEG %u bytes in %u chunks", (unsigned)jpg_len, (unsigned)total_chunks);
+
+							uint8_t *pkt = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+							if (!pkt)
+							{
+								ESP_LOGE(TAG, "Failed to allocate packet buffer for GET response");
+							}
+							else
+							{
+								size_t offset = 0;
+								for (uint16_t ci = 0; ci < total_chunks; ++ci)
+								{
+									size_t this_len = jpg_len - offset;
+									if (this_len > CHUNK_PAYLOAD)
+										this_len = CHUNK_PAYLOAD;
+
+									uint32_t net_fid = htonl(frame_id);
+									uint16_t net_total = htons(total_chunks);
+									uint16_t net_idx = htons(ci);
+
+									memcpy(pkt, &net_fid, 4);
+									memcpy(pkt + 4, &net_total, 2);
+									memcpy(pkt + 6, &net_idx, 2);
+									memcpy(pkt + HDR_SZ, jpg_buf + offset, this_len);
+
+									ssize_t sent = sendto(server_sock, pkt, HDR_SZ + this_len, 0, (struct sockaddr *)&sourceAddr, socklen);
+									if (sent < 0)
+									{
+										ESP_LOGE(TAG, "sendto failed chunk %u: errno %d", (unsigned)ci, errno);
+										break;
+									}
+
+									offset += this_len;
+									vTaskDelay(pdMS_TO_TICKS(1));
+								}
+
+								heap_caps_free(pkt);
+							}
+
+							frame_id++;
+						}
+						else
+						{
+							ESP_LOGE(TAG, "mbedtls_base64_encode failed rc=%d", rc);
+						}
+
+						heap_caps_free(b64);
+					}
+					else
+					{
+						ESP_LOGE(TAG, "Failed to allocate base64 buffer (%u)", (unsigned)b64_max);
+					}
+				}
+
+				if (converted && jpg_buf)
+					heap_caps_free(jpg_buf);
+
+				esp_camera_fb_return(fb);
+			}
+		}
+		else if (strcmp((char *)rx_buffer, "START") == 0)
+		{
+			if (stream_task != NULL)
+			{
+				ESP_LOGI(TAG, "stream already running");
+			}
+			else
+			{
+				stream_client_t *sc = (stream_client_t *)heap_caps_malloc(sizeof(stream_client_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+				if (sc)
+				{
+					memcpy(&sc->addr, &sourceAddr, sizeof(sourceAddr));
+					sc->addr_len = socklen;
+					BaseType_t r = xTaskCreate(stream_task_fn, "udp_stream", 8192, sc, tskIDLE_PRIORITY + 4, &stream_task);
+					if (r != pdPASS)
+					{
+						ESP_LOGE(TAG, "Failed to create stream task");
+						heap_caps_free(sc);
+						stream_task = NULL;
+					}
+					else
+					{
+						ESP_LOGI(TAG, "stream task created");
+					}
+				}
+				else
+				{
+					ESP_LOGE(TAG, "Failed to allocate stream client structure");
+				}
+			}
+		}
+		else if (strcmp((char *)rx_buffer, "STOP") == 0)
+		{
+			if (stream_task != NULL)
+			{
+				vTaskDelete(stream_task);
+				stream_task = NULL;
+				ESP_LOGI(TAG, "stream stopped");
+			}
+			else
+			{
+				ESP_LOGI(TAG, "no stream to stop");
+			}
+		}
+		else
+		{
+			// send ACK
+			const char *ack = "ACK";
+			int sent = sendto(server_sock, ack, strlen(ack), 0, (struct sockaddr *)&sourceAddr, socklen);
+			if (sent < 0)
+			{
+				ESP_LOGE(TAG, "Error occurred during sending: errno %d", errno);
+				break;
+			}
 		}
 	}
 	if (rx_buffer)

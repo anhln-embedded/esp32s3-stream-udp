@@ -5,8 +5,12 @@
 #include "udp_server.h"
 #include <stdio.h>
 
-#define WIFI_SSID "han_lap_2G"
-#define WIFI_PASS "12345678"
+// #define WIFI_SSID "han_lap_2G"
+// #define WIFI_PASS "12345678"
+
+#define WIFI_SSID "Tang 4."
+#define WIFI_PASS "0342349948"
+
 #define WIFI_MAXIMUM_RETRY 5
 #define UDP_PORT 1234
 
@@ -31,7 +35,7 @@ void app_main(void)
 	bsp_lcd_init();                       // 液晶屏初始化
 	vTaskDelay(500 / portTICK_PERIOD_MS); // 延时500毫秒
 	bsp_camera_init();                    // 摄像头初始化
-	app_camera_lcd();                     // 让摄像头画面显示到LCD上
+	// app_camera_lcd();                     // 让摄像头画面显示到LCD上
 	vTaskDelay(500 / portTICK_PERIOD_MS); // 延时500毫秒
 	wifi_init_sta();
 }
