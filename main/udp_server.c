@@ -4,6 +4,7 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "img_converters.h"
 #include "netdb.h"
@@ -12,6 +13,7 @@
 #include <arpa/inet.h>
 #include <mbedtls/base64.h>
 #include <stdbool.h>
+
 
 static const char *TAG = "udp_server";
 static TaskHandle_t udp_task = NULL;
@@ -45,6 +47,131 @@ static void stream_task_fn(void *arg)
 
 	const size_t RX_BUF_SIZE = 1472; /* increased to fit larger MTU, fewer chunks */
 	ESP_LOGI(TAG, "stream_task_fn started for client (will stream frames)");
+
+	/* Encoder worker: queue holds camera_fb_t* pointers. Producer enqueues fb for encoding. */
+	QueueHandle_t enc_q = xQueueCreate(2, sizeof(camera_fb_t *));
+	if (!enc_q)
+	{
+		ESP_LOGW(TAG, "stream: failed to create encoder queue, continuing without offload");
+	}
+
+	typedef struct
+	{
+		stream_client_t client;
+		QueueHandle_t q;
+	} encoder_params_t;
+
+	// encoder task - lower priority; converts frames to JPEG and sends
+	void encoder_task_fn(void *parm)
+	{
+		encoder_params_t *p = (encoder_params_t *)parm;
+		stream_client_t client_local = p->client;
+		QueueHandle_t q_local = p->q;
+		heap_caps_free(p);
+
+		while (1)
+		{
+			camera_fb_t *fb_enc = NULL;
+			if (xQueueReceive(q_local, &fb_enc, portMAX_DELAY) == pdTRUE)
+			{
+				if (!fb_enc)
+					continue;
+
+				uint8_t *jpg_buf = NULL;
+				size_t jpg_len = 0;
+				bool converted = false;
+
+				if (fb_enc->format == PIXFORMAT_JPEG)
+				{
+					jpg_buf = fb_enc->buf;
+					jpg_len = fb_enc->len;
+				}
+				else
+				{
+					if (!frame2jpg(fb_enc, 30, &jpg_buf, &jpg_len))
+					{
+						ESP_LOGE(TAG, "encoder: frame2jpg failed");
+						jpg_buf = NULL;
+						jpg_len = 0;
+					}
+					else
+					{
+						converted = true;
+					}
+				}
+
+				if (jpg_buf && jpg_len > 0)
+				{
+					const size_t HDR_SZ = 8;
+					const size_t CHUNK_PAYLOAD = RX_BUF_SIZE - HDR_SZ;
+					uint16_t total_chunks = (jpg_len + CHUNK_PAYLOAD - 1) / CHUNK_PAYLOAD;
+
+					uint8_t *pkt = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+					if (pkt)
+					{
+						size_t offset = 0;
+						for (uint16_t ci = 0; ci < total_chunks; ++ci)
+						{
+							size_t this_len = jpg_len - offset;
+							if (this_len > CHUNK_PAYLOAD)
+								this_len = CHUNK_PAYLOAD;
+
+							uint32_t net_fid = htonl(frame_id);
+							uint16_t net_total = htons(total_chunks);
+							uint16_t net_idx = htons(ci);
+
+							memcpy(pkt, &net_fid, 4);
+							memcpy(pkt + 4, &net_total, 2);
+							memcpy(pkt + 6, &net_idx, 2);
+							memcpy(pkt + HDR_SZ, jpg_buf + offset, this_len);
+
+							ssize_t sent = sendto(server_sock, pkt, HDR_SZ + this_len, 0, (struct sockaddr *)&client_local.addr, client_local.addr_len);
+							if (sent < 0)
+							{
+								ESP_LOGE(TAG, "encoder: sendto failed chunk %u: errno %d", (unsigned)ci, errno);
+								break;
+							}
+							offset += this_len;
+							taskYIELD();
+						}
+						frame_id++;
+						heap_caps_free(pkt);
+					}
+				}
+
+				if (converted && jpg_buf)
+					heap_caps_free(jpg_buf);
+				esp_camera_fb_return(fb_enc);
+			}
+		}
+
+		vTaskDelete(NULL);
+	}
+
+	// create encoder task params
+	encoder_params_t *enc_params = NULL;
+	if (enc_q)
+	{
+		enc_params = heap_caps_malloc(sizeof(encoder_params_t), MALLOC_CAP_8BIT);
+		if (enc_params)
+		{
+			memcpy(&enc_params->client, &client, sizeof(client));
+			enc_params->q = enc_q;
+			BaseType_t r = xTaskCreate(encoder_task_fn, "encoder", 8192, enc_params, tskIDLE_PRIORITY + 2, NULL);
+			if (r != pdPASS)
+			{
+				ESP_LOGE(TAG, "stream: failed to create encoder task");
+				heap_caps_free(enc_params);
+				vQueueDelete(enc_q);
+				enc_q = NULL;
+			}
+		}
+		else
+		{
+			vQueueDelete(enc_q);
+			enc_q = NULL;
+		}
+	}
 
 	while (1)
 	{
@@ -100,6 +227,18 @@ static void stream_task_fn(void *arg)
 		{
 			jpg_buf = fb->buf;
 			jpg_len = fb->len;
+		}
+		else if (enc_q)
+		{
+			/* try to offload encoding; if queue full, drop this frame */
+			if (xQueueSend(enc_q, &fb, 0) != pdTRUE)
+			{
+				esp_camera_fb_return(fb);
+				taskYIELD();
+				continue;
+			}
+			/* producer must not return fb on success; encoder will return it */
+			continue; /* continue producer loop; encoder will handle sending */
 		}
 		else
 		{
